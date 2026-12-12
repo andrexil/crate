@@ -232,6 +232,7 @@ fn build(config: &Config) -> Result<(VirtMachine, Vec<Arc<AppDisplay>>), Status>
         networks,
         consoles,
         displays,
+        audio: config.audio.clone(),
         input: InputConfig {
             keyboard: config.input & display::INPUT_KEYBOARD != 0,
             tablet: config.input & display::INPUT_TABLET != 0,

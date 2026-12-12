@@ -8,7 +8,7 @@
  *
  * Describe a machine with a crate_config, create a crate_machine from it, and
  * start it. The machine runs on its own threads. What it produces (console
- * output, frames, state changes, log messages) arrives through callbacks on
+ * output, video frames, audio, state changes, log messages) arrives through callbacks on
  * those threads, so an app hops to its own thread before touching its UI. What
  * the app sends in (console input, keys, the pointer) goes through calls that
  * any thread may make.
@@ -214,6 +214,26 @@ crate_status crate_config_add_console(crate_config *config, crate_console_kind k
    guest is not reading. The app offers the rest when input_ready says so. */
 size_t crate_console_write(crate_machine *machine, uint32_t console, const uint8_t *bytes,
                            size_t length);
+
+/* ---------------------------------------------------------------- audio */
+
+typedef struct crate_audio_callbacks {
+    size_t size; /* sizeof(crate_audio_callbacks) */
+    void *context;
+    /* Playback at 48000 Hz. Each frame is two signed 16-bit samples, left
+       then right. The samples are valid only for this call. Copy or enqueue
+       them promptly. The engine paces playback on its own thread, so the
+       callback must not wait for a device, call back into the machine or
+       block on the UI. */
+    void (*output)(void *context, const int16_t *interleaved, size_t frames);
+} crate_audio_callbacks;
+
+/* Add one playback-only virtio sound device. The callbacks are copied.
+   Keep context alive until crate_machine_free returns for every machine
+   made with this config. A missing output callback or a second device
+   returns CRATE_ERR_INVALID_ARGUMENT. No sound device is added by default. */
+crate_status crate_config_add_audio_output(crate_config *config,
+                                            const crate_audio_callbacks *callbacks);
 
 /* ---------------------------------------------------------------- display */
 

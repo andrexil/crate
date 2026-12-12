@@ -50,7 +50,7 @@ changes incompatibly as needed (see
       crate-core        machine model: guest memory, CPUs, buses, interrupts, traits
       crate-jit         the translator (CPU backend for hosts without a hypervisor)
       crate-hvf         CPU backend on Apple's Hypervisor framework (macOS)
-      crate-devices     GICv3, UART, RTC, virtio (block, network, console)
+      crate-devices     GICv3, UART, RTC, virtio (block, network, console, GPU, input, sound)
       crate-virt        the virt machine: memory map, device tree, Linux boot
       crate-host        executable memory, guest RAM, disks, network, GPU
       crate-vnc         an optional VNC server for a display
@@ -82,6 +82,13 @@ attestation of the commit and workflow that built it. The app links libslirp
 itself. On iOS the app passes in executable memory that a debugger it attached
 has prepared (see `crate_config_set_jit_region`); crate cannot get its own
 there.
+
+For audio playback, call `crate_config_add_audio_output` before creating the
+machine. Linux can then use the `virtio_snd` driver. The device offers one
+48 kHz stereo S16_LE stream. A guest mixer can convert other sample rates.
+The engine delivers interleaved samples on a worker thread. The application
+copies them into a bounded playback queue and keeps the callback context
+alive until `crate_machine_free` returns. Capture is unsupported.
 
 `tools/crate-boot/build.sh` builds a C program that boots a guest through the
 API, as an app does:

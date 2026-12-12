@@ -413,6 +413,7 @@ fn run(args: Args) -> Result<StopReason> {
         networks,
         consoles,
         displays,
+        audio: None,
         input: InputConfig {
             keyboard: args.display.is_some(),
             tablet: args.display.is_some(),

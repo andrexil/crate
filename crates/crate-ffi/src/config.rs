@@ -9,7 +9,9 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::net::Ipv4Addr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use crate_devices::virtio::sound;
 use crate_host::slirp::PortForward;
 use crate_virt::ConsoleKind;
 use crate_virt::layout::{MAX_CPUS, MAX_MEMORY, MIN_MEMORY};
@@ -43,6 +45,14 @@ pub(crate) struct Network {
 
 pub type OutputFn = unsafe extern "C" fn(*mut c_void, u32, *const u8, usize);
 pub type InputReadyFn = unsafe extern "C" fn(*mut c_void, u32);
+
+/// `crate_audio_callbacks`, as laid out in crate.h.
+#[repr(C)]
+pub struct AudioCallbacks {
+    size: usize,
+    context: *mut c_void,
+    output: Option<unsafe extern "C" fn(*mut c_void, *const i16, usize)>,
+}
 
 /// `crate_console_callbacks`, as laid out in crate.h.
 #[repr(C)]
@@ -90,6 +100,7 @@ pub struct Config {
     pub(crate) disks: Vec<Disk>,
     pub(crate) networks: Vec<Network>,
     pub(crate) consoles: Vec<Console>,
+    pub(crate) audio: Option<sound::Output>,
     pub(crate) displays: Vec<crate::display::Display>,
     /// CRATE_INPUT_* bits.
     pub(crate) input: u32,
@@ -183,6 +194,7 @@ pub unsafe extern "C" fn crate_config_new(machine: *const c_char) -> *mut Config
         disks: Vec::new(),
         networks: Vec::new(),
         consoles: Vec::new(),
+        audio: None,
         displays: Vec::new(),
         input: 0,
         state: None,
@@ -639,6 +651,40 @@ pub unsafe extern "C" fn crate_config_add_console(
     }
 }
 
+/// `crate_config_add_audio_output`.
+///
+/// # Safety
+///
+/// As for `crate_config_free`. A non-null `callbacks` points to at least
+/// its size field and the bytes that size promises. The callback and its
+/// context must be valid on the audio thread until the machine is freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn crate_config_add_audio_output(
+    config: *mut Config,
+    callbacks: *const AudioCallbacks,
+) -> Status {
+    // SAFETY: the caller guarantees a live config and the declared bytes.
+    unsafe {
+        with(config, |c| {
+            if c.audio.is_some() {
+                return fail(Status::InvalidArgument, "virt has one sound card");
+            }
+            if callbacks.is_null() || (*callbacks).size < size_of::<AudioCallbacks>() {
+                return fail(Status::InvalidArgument, "missing audio callbacks");
+            }
+            let Some(output) = (*callbacks).output else {
+                return fail(Status::InvalidArgument, "missing audio output callback");
+            };
+            let context = Context((*callbacks).context);
+            c.audio = Some(Arc::new(move |samples| {
+                // The device emits complete interleaved stereo frames.
+                output(context.get(), samples.as_ptr(), samples.len() / 2)
+            }));
+            Status::Ok
+        })
+    }
+}
+
 /// `crate_config_set_state_callback`.
 ///
 /// # Safety
@@ -670,6 +716,44 @@ mod tests {
     fn new() -> *mut Config {
         // SAFETY: a literal C string.
         unsafe { crate_config_new(c"virt".as_ptr()) }
+    }
+
+    #[test]
+    fn audio_is_optional_and_passes_frame_counts() {
+        unsafe extern "C" fn record(ctx: *mut c_void, pcm: *const i16, frames: usize) {
+            // SAFETY: this test passes a live Vec and calls the callback once.
+            unsafe {
+                let samples = std::slice::from_raw_parts(pcm, frames * 2);
+                (*ctx.cast::<Vec<i16>>()).extend_from_slice(samples);
+            }
+        }
+
+        let mut received = Vec::<i16>::new();
+        let mut callbacks = AudioCallbacks {
+            size: size_of::<AudioCallbacks>(),
+            context: std::ptr::from_mut(&mut received).cast(),
+            output: None,
+        };
+        // SAFETY: the config, callback and context live through all calls.
+        unsafe {
+            let config = new();
+            assert!((*config).audio.is_none());
+            let add = |cb| crate_config_add_audio_output(config, cb);
+            assert_eq!(add(std::ptr::null()), Status::InvalidArgument);
+            let short = size_of::<usize>();
+            assert_eq!(
+                add(std::ptr::from_ref(&short).cast()),
+                Status::InvalidArgument
+            );
+            assert_eq!(add(&callbacks), Status::InvalidArgument);
+            callbacks.output = Some(record);
+            assert_eq!(add(&callbacks), Status::Ok);
+            assert_eq!(add(&callbacks), Status::InvalidArgument);
+            let output = (*config).audio.clone().unwrap();
+            crate_config_free(config);
+            output(&[i16::MIN, 0, 17, i16::MAX]);
+        }
+        assert_eq!(received, [i16::MIN, 0, 17, i16::MAX]);
     }
 
     #[test]

@@ -32,6 +32,7 @@ use crate_devices::virtio::console::{Console, ConsoleInput};
 use crate_devices::virtio::gpu::{Gpu, GpuConfig, GpuControl};
 use crate_devices::virtio::input::{Input, InputKind, Inputs};
 use crate_devices::virtio::mmio::VirtioMmio;
+use crate_devices::virtio::sound::{self, Sound};
 use crate_devices::virtio::{VirtioDevice, block::Block, net::Net};
 use crate_devices::{pl011, pl011::Pl011, pl031, pl031::Pl031};
 use crate_host::ram::AnonymousRam;
@@ -113,6 +114,8 @@ pub struct VirtConfig {
     /// virtio-gpu devices, each with one screen.
     pub displays: Vec<DisplayConfig>,
     pub input: InputConfig,
+    /// One optional playback-only virtio sound card, 48 kHz stereo.
+    pub audio: Option<sound::Output>,
 }
 
 enum ConsoleHandle {
@@ -173,6 +176,7 @@ impl VirtMachine {
             + config.displays.len()
             + config.input.keyboard as usize
             + config.input.tablet as usize
+            + config.audio.is_some() as usize
             + config
                 .consoles
                 .iter()
@@ -314,6 +318,9 @@ impl VirtMachine {
             let device = Input::new(InputKind::Tablet, "crate tablet");
             tablet = Some(device.sender());
             devices.push(Box::new(device));
+        }
+        if let Some(output) = config.audio {
+            devices.push(Box::new(Sound::new(output, run.clone())?));
         }
         let virtio_count = devices.len();
         for (slot, device) in devices.into_iter().enumerate() {
@@ -683,6 +690,7 @@ mod tests {
             consoles: Vec::new(),
             displays: Vec::new(),
             input: InputConfig::default(),
+            audio: None,
         };
         assert!(matches!(
             VirtMachine::new(config(0, 1 << 30)),
@@ -696,5 +704,18 @@ mod tests {
             matches!(VirtMachine::new(config(1, 1 << 30)), Err(Error::Io { .. })),
             "no kernel file"
         );
+        let mut full = config(1, 1 << 30);
+        full.consoles = (0..VIRTIO_SLOTS)
+            .map(|_| ConsoleConfig {
+                kind: ConsoleKind::Virtio,
+                output: Arc::new(|_| {}),
+                input_ready: None,
+            })
+            .collect();
+        full.audio = Some(Arc::new(|_| {}));
+        assert!(matches!(
+            VirtMachine::new(full),
+            Err(Error::InvalidArgument(message)) if message.contains("virtio devices")
+        ));
     }
 }
