@@ -117,8 +117,19 @@ pub const BUTTON_MIDDLE: u32 = 1 << 2;
 
 /// The largest pointer coordinate: 0 to this spans the screen.
 pub const POINTER_MAX: u32 = 32767;
+/// How many fingers a direct touchscreen can report at once.
+pub const MAX_TOUCHES: usize = 10;
 
-/// Input for the guest's keyboard and tablet.
+/// One finger on a direct touchscreen: a stable `id` from 0 to
+/// `MAX_TOUCHES` - 1 while it stays down, at `x`, `y` from 0 to `POINTER_MAX`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TouchPoint {
+    pub id: u32,
+    pub x: u32,
+    pub y: u32,
+}
+
+/// Input for the guest's keyboard, tablet and touchscreen.
 pub trait InputSink: Send + Sync {
     /// `code` is a Linux input event code (KEY_A is 30).
     fn key(&self, code: u16, down: bool);
@@ -127,6 +138,8 @@ pub trait InputSink: Send + Sync {
     fn pointer(&self, x: u32, y: u32, buttons: u32);
     /// Wheel notches: positive `dy` down, positive `dx` right.
     fn scroll(&self, dx: i32, dy: i32);
+    /// All fingers down on the touchscreen now; an empty slice lifts them.
+    fn touch(&self, _points: &[TouchPoint]) {}
 }
 
 #[cfg(test)]

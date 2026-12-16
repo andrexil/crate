@@ -86,6 +86,8 @@ pub struct InputConfig {
     pub keyboard: bool,
     /// An absolute pointer.
     pub tablet: bool,
+    /// A direct multi-touch touchscreen.
+    pub touchscreen: bool,
 }
 
 /// The modes a display offers unless told otherwise: the preferred first.
@@ -319,6 +321,12 @@ impl VirtMachine {
             tablet = Some(device.sender());
             devices.push(Box::new(device));
         }
+        let mut touchscreen = None;
+        if config.input.touchscreen {
+            let device = Input::new(InputKind::Touchscreen, "crate touchscreen");
+            touchscreen = Some(device.sender());
+            devices.push(Box::new(device));
+        }
         if let Some(audio) = config.audio {
             devices.push(Box::new(Sound::new(audio, run.clone())?));
         }
@@ -373,7 +381,7 @@ impl VirtMachine {
             board,
             consoles,
             displays,
-            input: Arc::new(Inputs::new(keyboard, tablet)),
+            input: Arc::new(Inputs::new(keyboard, tablet, touchscreen)),
             dtb,
             _ram: ram,
         })

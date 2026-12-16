@@ -338,11 +338,13 @@ crate_status crate_display_set_modes(crate_machine *machine, uint32_t display,
 /* ---------------------------------------------------------------- input */
 
 #define CRATE_INPUT_KEYBOARD (1u << 0)
-#define CRATE_INPUT_TABLET (1u << 1) /* an absolute pointer: positions, not movements */
+#define CRATE_INPUT_TABLET (1u << 1)     /* an absolute pointer: positions, not movements */
+#define CRATE_INPUT_TOUCHSCREEN (1u << 2) /* a direct multi-touch screen, up to 10 fingers */
 
-/* virtio-input devices: a keyboard and a tablet with three buttons and a
-   wheel each way, each its own device. A machine with a display wants both:
-   without input devices the guest ignores the app. */
+/* virtio-input devices: a keyboard, a tablet with three buttons and a wheel
+   each way, and a direct multi-touch touchscreen, each its own device. A
+   machine with a display wants all three: without input devices the guest
+   ignores the app. */
 crate_status crate_config_add_input(crate_config *config, uint32_t devices);
 
 /* Keys are Linux input event codes (KEY_A is 30), the guest's own names for them. */
@@ -353,6 +355,15 @@ void crate_input_key(crate_machine *machine, uint16_t code, bool down);
 void crate_input_pointer(crate_machine *machine, uint32_t x, uint32_t y, uint32_t buttons);
 /* Wheel notches: positive dy scrolls down, positive dx right. */
 void crate_input_scroll(crate_machine *machine, int32_t dx, int32_t dy);
+
+/* One finger on the touchscreen. */
+typedef struct crate_touch_point {
+    uint32_t id; /* 0 to 9, stable while that finger stays down */
+    uint32_t x;  /* 0 to 32767 across the display */
+    uint32_t y;  /* 0 to 32767 down the display */
+} crate_touch_point;
+/* All fingers down on the touchscreen now, or NULL/0 to lift them all. */
+void crate_input_touch(crate_machine *machine, const crate_touch_point *points, size_t count);
 
 /* ---------------------------------------------------------------- running it */
 

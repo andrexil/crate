@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate_core::display::{DisplayControl, DisplaySink, Frame, Mode};
+use crate_core::display::{DisplayControl, DisplaySink, Frame, MAX_TOUCHES, Mode, TouchPoint};
 use crate_devices::virtio::gpu::edid::MAX_MODES;
 use crate_virt::{DEFAULT_MODES, DisplayConfig, VirtMachine};
 use crate_vnc::VncServer;
@@ -22,6 +22,15 @@ use crate::{Context, Status, fail, fail_with, guarded};
 
 pub(crate) const INPUT_KEYBOARD: u32 = 1 << 0;
 pub(crate) const INPUT_TABLET: u32 = 1 << 1;
+pub(crate) const INPUT_TOUCHSCREEN: u32 = 1 << 2;
+
+/// `crate_touch_point`.
+#[repr(C)]
+pub struct CTouchPoint {
+    pub id: u32,
+    pub x: u32,
+    pub y: u32,
+}
 
 /// `crate_frame`.
 #[repr(C)]
@@ -370,7 +379,7 @@ pub unsafe extern "C" fn crate_config_add_input(config: *mut Config, devices: u3
     // SAFETY: the caller's contract.
     unsafe {
         with(config, |c| {
-            if devices & !(INPUT_KEYBOARD | INPUT_TABLET) != 0 {
+            if devices & !(INPUT_KEYBOARD | INPUT_TABLET | INPUT_TOUCHSCREEN) != 0 {
                 return fail(
                     Status::InvalidArgument,
                     format!("no input devices {devices:#x}"),
@@ -492,6 +501,42 @@ pub unsafe extern "C" fn crate_input_scroll(machine: *mut Machine, dx: i32, dy: 
     }
 }
 
+/// `crate_input_touch`.
+///
+/// # Safety
+///
+/// `machine` is NULL or a live machine; `points` is NULL or points to
+/// `count` readable touch points.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn crate_input_touch(
+    machine: *mut Machine,
+    points: *const CTouchPoint,
+    count: usize,
+) {
+    // SAFETY: the caller's contract.
+    if let Some(m) = unsafe { machine.as_ref() } {
+        guarded(|| {
+            let count = count.min(MAX_TOUCHES);
+            let touches: Vec<TouchPoint> = if count == 0 || points.is_null() {
+                Vec::new()
+            } else {
+                // SAFETY: the caller passes count readable points.
+                let slice = unsafe { std::slice::from_raw_parts(points, count) };
+                slice
+                    .iter()
+                    .map(|point| TouchPoint {
+                        id: point.id,
+                        x: point.x,
+                        y: point.y,
+                    })
+                    .collect()
+            };
+            m.virt.input().touch(&touches);
+            Status::Ok
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -547,8 +592,8 @@ mod tests {
                 crate_config_add_vnc(c, 0, c"127.0.0.1:5905".as_ptr()),
                 Status::InvalidArgument
             );
-            assert_eq!(crate_config_add_input(c, 3), Status::Ok);
-            assert_eq!(crate_config_add_input(c, 4), Status::InvalidArgument);
+            assert_eq!(crate_config_add_input(c, 7), Status::Ok);
+            assert_eq!(crate_config_add_input(c, 8), Status::InvalidArgument);
             let config = &*c;
             assert_eq!(config.displays[0].gpu, Gpu::Virgl);
             assert_eq!(config.displays[0].modes[1], Mode::new(1280, 960));

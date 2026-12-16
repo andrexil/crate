@@ -15,7 +15,9 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use crate_core::display::{BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, InputSink, POINTER_MAX};
+use crate_core::display::{
+    BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, InputSink, MAX_TOUCHES, POINTER_MAX, TouchPoint,
+};
 use crate_core::warn;
 
 use super::{Activation, F_VERSION_1, Interrupt, Queue, VirtioDevice, read_config_bytes};
@@ -45,9 +47,18 @@ pub const REL_HWHEEL: u16 = 0x06;
 pub const REL_WHEEL: u16 = 0x08;
 pub const ABS_X: u16 = 0x00;
 pub const ABS_Y: u16 = 0x01;
+pub const ABS_MT_SLOT: u16 = 0x2f;
+pub const ABS_MT_POSITION_X: u16 = 0x35;
+pub const ABS_MT_POSITION_Y: u16 = 0x36;
+pub const ABS_MT_TRACKING_ID: u16 = 0x39;
 pub const BTN_LEFT: u16 = 0x110;
 pub const BTN_RIGHT: u16 = 0x111;
 pub const BTN_MIDDLE: u16 = 0x112;
+pub const BTN_TOUCH: u16 = 0x14a;
+/// INPUT_PROP_DIRECT (bit 1 of the property bitmap): a touchscreen, not a
+/// pointer.
+const INPUT_PROP_DIRECT: u16 = 0x01;
+const TRACKING_MAX: u16 = u16::MAX;
 /// The keyboard offers every key code from 1 (KEY_ESC) to this (KEY_MICMUTE).
 const LAST_KEY: u16 = 248;
 
@@ -60,6 +71,9 @@ pub enum InputKind {
     /// An absolute pointer, 0 to POINTER_MAX on each axis, with three buttons
     /// and both wheels.
     Tablet,
+    /// A direct multi-touch screen, 0 to POINTER_MAX on each axis, with up to
+    /// MAX_TOUCHES fingers.
+    Touchscreen,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,25 +190,19 @@ impl Input {
                 let product: u16 = match self.kind {
                     InputKind::Keyboard => 1,
                     InputKind::Tablet => 2,
+                    InputKind::Touchscreen => 3,
                 };
                 [BUS_VIRTUAL, VENDOR, product, 1]
                     .iter()
                     .flat_map(|v| v.to_le_bytes())
                     .collect()
             }
-            (CFG_PROP_BITS, 0) => Vec::new(),
+            (CFG_PROP_BITS, 0) => match self.kind {
+                InputKind::Touchscreen => bitmap(&[INPUT_PROP_DIRECT]),
+                _ => Vec::new(),
+            },
             (CFG_EV_BITS, kind) => bitmap(&self.codes(kind as u16)),
-            (CFG_ABS_INFO, axis) if self.kind == InputKind::Tablet => {
-                if axis as u16 == ABS_X || axis as u16 == ABS_Y {
-                    // min, max, fuzz, flat, resolution
-                    [0, POINTER_MAX, 0, 0, 0]
-                        .iter()
-                        .flat_map(|v: &u32| v.to_le_bytes())
-                        .collect()
-                } else {
-                    Vec::new()
-                }
-            }
+            (CFG_ABS_INFO, axis) => self.abs_info(axis as u16),
             _ => Vec::new(),
         }
     }
@@ -209,8 +217,39 @@ impl Input {
             (InputKind::Tablet, EV_KEY) => vec![BTN_LEFT, BTN_RIGHT, BTN_MIDDLE],
             (InputKind::Tablet, EV_REL) => vec![REL_HWHEEL, REL_WHEEL],
             (InputKind::Tablet, EV_ABS) => vec![ABS_X, ABS_Y],
+            (InputKind::Touchscreen, EV_KEY) => vec![BTN_TOUCH],
+            (InputKind::Touchscreen, EV_ABS) => vec![
+                ABS_X,
+                ABS_Y,
+                ABS_MT_SLOT,
+                ABS_MT_POSITION_X,
+                ABS_MT_POSITION_Y,
+                ABS_MT_TRACKING_ID,
+            ],
             _ => Vec::new(),
         }
+    }
+
+    /// The ABS_INFO for one axis, as min, max, fuzz, flat, resolution; empty
+    /// when the device has no such axis.
+    fn abs_info(&self, axis: u16) -> Vec<u8> {
+        let info: Option<[u32; 5]> = match self.kind {
+            InputKind::Keyboard => None,
+            InputKind::Tablet => match axis {
+                ABS_X | ABS_Y => Some([0, POINTER_MAX, 0, 0, 0]),
+                _ => None,
+            },
+            InputKind::Touchscreen => match axis {
+                ABS_X | ABS_Y | ABS_MT_POSITION_X | ABS_MT_POSITION_Y => {
+                    Some([0, POINTER_MAX, 0, 0, 0])
+                }
+                ABS_MT_SLOT => Some([0, (MAX_TOUCHES - 1) as u32, 0, 0, 0]),
+                ABS_MT_TRACKING_ID => Some([0, u32::from(TRACKING_MAX), 0, 0, 0]),
+                _ => None,
+            },
+        };
+        info.map(|values| values.iter().flat_map(|v| v.to_le_bytes()).collect())
+            .unwrap_or_default()
     }
 
     fn config(&self) -> Vec<u8> {
@@ -302,19 +341,125 @@ impl VirtioDevice for Input {
     }
 }
 
-/// A keyboard and a tablet behind `InputSink`.
+#[derive(Clone, Copy)]
+struct ActiveTouch {
+    x: u32,
+    y: u32,
+}
+
+/// The contacts on the touchscreen last reported to the guest, so each frame
+/// can be sent as Linux multi-touch protocol B slot changes.
+struct TouchState {
+    slots: [Option<ActiveTouch>; MAX_TOUCHES],
+    primary: Option<(u32, u32)>,
+    next_tracking: u16,
+}
+
+impl Default for TouchState {
+    fn default() -> Self {
+        TouchState {
+            slots: [None; MAX_TOUCHES],
+            primary: None,
+            next_tracking: 0,
+        }
+    }
+}
+
+impl TouchState {
+    /// The events for a new set of contacts, ending with ABS_X/Y for the
+    /// primary (lowest-numbered) contact. Empty when nothing changed.
+    fn frame(&mut self, points: &[TouchPoint]) -> Vec<Event> {
+        let mut next: [Option<TouchPoint>; MAX_TOUCHES] = [None; MAX_TOUCHES];
+        for point in points {
+            let slot = point.id as usize;
+            if slot < MAX_TOUCHES && next[slot].is_none() {
+                next[slot] = Some(*point);
+            }
+        }
+        let before = self.slots.iter().flatten().count();
+        let mut events = Vec::new();
+        for (slot, next_point) in next.iter().enumerate() {
+            match (self.slots[slot], *next_point) {
+                (None, Some(point)) => {
+                    let x = point.x.min(POINTER_MAX);
+                    let y = point.y.min(POINTER_MAX);
+                    let tracking = self.next_tracking;
+                    self.next_tracking = if tracking == TRACKING_MAX {
+                        0
+                    } else {
+                        tracking + 1
+                    };
+                    self.slots[slot] = Some(ActiveTouch { x, y });
+                    events.push(Event::new(EV_ABS, ABS_MT_SLOT, slot as i32));
+                    events.push(Event::new(EV_ABS, ABS_MT_TRACKING_ID, i32::from(tracking)));
+                    events.push(Event::new(EV_ABS, ABS_MT_POSITION_X, x as i32));
+                    events.push(Event::new(EV_ABS, ABS_MT_POSITION_Y, y as i32));
+                }
+                (Some(old), Some(point)) => {
+                    let x = point.x.min(POINTER_MAX);
+                    let y = point.y.min(POINTER_MAX);
+                    if x != old.x || y != old.y {
+                        self.slots[slot] = Some(ActiveTouch { x, y });
+                        events.push(Event::new(EV_ABS, ABS_MT_SLOT, slot as i32));
+                        events.push(Event::new(EV_ABS, ABS_MT_POSITION_X, x as i32));
+                        events.push(Event::new(EV_ABS, ABS_MT_POSITION_Y, y as i32));
+                    }
+                }
+                (Some(_), None) => {
+                    self.slots[slot] = None;
+                    events.push(Event::new(EV_ABS, ABS_MT_SLOT, slot as i32));
+                    events.push(Event::new(EV_ABS, ABS_MT_TRACKING_ID, -1));
+                }
+                (None, None) => {}
+            }
+        }
+        let after = self.slots.iter().flatten().count();
+        if before == 0 && after > 0 {
+            events.insert(0, Event::new(EV_KEY, BTN_TOUCH, 1));
+        }
+        if before > 0 && after == 0 {
+            events.push(Event::new(EV_KEY, BTN_TOUCH, 0));
+        }
+        let primary = self
+            .slots
+            .iter()
+            .flatten()
+            .next()
+            .map(|touch| (touch.x, touch.y));
+        if let Some((x, y)) = primary {
+            if self.primary != Some((x, y)) {
+                events.push(Event::new(EV_ABS, ABS_X, x as i32));
+                events.push(Event::new(EV_ABS, ABS_Y, y as i32));
+                self.primary = Some((x, y));
+            }
+        } else {
+            self.primary = None;
+        }
+        events
+    }
+}
+
+/// A keyboard, a tablet and a touchscreen behind `InputSink`.
 pub struct Inputs {
     keyboard: Option<EventSender>,
     tablet: Option<EventSender>,
+    touchscreen: Option<EventSender>,
     buttons: Mutex<u32>,
+    touch: Mutex<TouchState>,
 }
 
 impl Inputs {
-    pub fn new(keyboard: Option<EventSender>, tablet: Option<EventSender>) -> Self {
+    pub fn new(
+        keyboard: Option<EventSender>,
+        tablet: Option<EventSender>,
+        touchscreen: Option<EventSender>,
+    ) -> Self {
         Inputs {
             keyboard,
             tablet,
+            touchscreen,
             buttons: Mutex::new(0),
+            touch: Mutex::new(TouchState::default()),
         }
     }
 }
@@ -366,6 +511,16 @@ impl InputSink for Inputs {
             tablet.send(&events);
         }
     }
+
+    fn touch(&self, points: &[TouchPoint]) {
+        let Some(touchscreen) = &self.touchscreen else {
+            return;
+        };
+        let events = self.touch.lock().unwrap().frame(points);
+        if !events.is_empty() {
+            touchscreen.send(&events);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -414,7 +569,7 @@ mod tests {
     fn delivers_events_and_keeps_a_backlog() {
         let memory = memory();
         let mut dev = Input::new(InputKind::Tablet, "t");
-        let inputs = Inputs::new(None, Some(dev.sender()));
+        let inputs = Inputs::new(None, Some(dev.sender()), None);
         inputs.pointer(1, 2, 0);
         dev.activate(Activation {
             memory: memory.clone(),
@@ -453,5 +608,124 @@ mod tests {
         memory.read(DATA + 48, &mut rest).unwrap();
         assert_eq!(&rest[0..8], &Event::new(EV_SYN, SYN_REPORT, 0).bytes());
         assert_eq!(&rest[8..16], &Event::new(EV_REL, REL_WHEEL, -1).bytes());
+    }
+
+    #[test]
+    fn touchscreen_answers_queries_and_sends_multitouch_frames() {
+        let mut dev = Input::new(InputKind::Touchscreen, "crate touchscreen");
+        assert_eq!(ask(&mut dev, CFG_ID_NAME, 0), b"crate touchscreen");
+        assert_eq!(
+            ask(&mut dev, CFG_ID_DEVIDS, 0),
+            [6, 0, 0x72, 0x63, 3, 0, 1, 0]
+        );
+        assert_eq!(ask(&mut dev, CFG_PROP_BITS, 0), [0b10]);
+        let keys = ask(&mut dev, CFG_EV_BITS, EV_KEY as u8);
+        assert_eq!(keys.len(), BTN_TOUCH as usize / 8 + 1);
+        assert_eq!(keys[BTN_TOUCH as usize / 8], 1 << (BTN_TOUCH % 8));
+        let axes = ask(&mut dev, CFG_EV_BITS, EV_ABS as u8);
+        assert_eq!(axes.len(), 8);
+        assert_eq!(axes[0], 0b11, "ABS_X and ABS_Y");
+        for code in [
+            ABS_MT_SLOT,
+            ABS_MT_POSITION_X,
+            ABS_MT_POSITION_Y,
+            ABS_MT_TRACKING_ID,
+        ] {
+            assert_eq!(axes[code as usize / 8] & (1 << (code % 8)), 1 << (code % 8));
+        }
+        let slot = ask(&mut dev, CFG_ABS_INFO, ABS_MT_SLOT as u8);
+        assert_eq!(slot.len(), 20);
+        assert_eq!(&slot[4..8], &((MAX_TOUCHES - 1) as u32).to_le_bytes());
+        let pos = ask(&mut dev, CFG_ABS_INFO, ABS_MT_POSITION_Y as u8);
+        assert_eq!(&pos[4..8], &POINTER_MAX.to_le_bytes());
+        let track = ask(&mut dev, CFG_ABS_INFO, ABS_MT_TRACKING_ID as u8);
+        assert_eq!(&track[4..8], &65535u32.to_le_bytes());
+        assert!(ask(&mut dev, CFG_ABS_INFO, 0x3f).is_empty());
+
+        let mut state = TouchState::default();
+        let down = state.frame(&[
+            TouchPoint {
+                id: 0,
+                x: 100,
+                y: 200,
+            },
+            TouchPoint {
+                id: 2,
+                x: 500,
+                y: 600,
+            },
+        ]);
+        assert_eq!(
+            down,
+            vec![
+                Event::new(EV_KEY, BTN_TOUCH, 1),
+                Event::new(EV_ABS, ABS_MT_SLOT, 0),
+                Event::new(EV_ABS, ABS_MT_TRACKING_ID, 0),
+                Event::new(EV_ABS, ABS_MT_POSITION_X, 100),
+                Event::new(EV_ABS, ABS_MT_POSITION_Y, 200),
+                Event::new(EV_ABS, ABS_MT_SLOT, 2),
+                Event::new(EV_ABS, ABS_MT_TRACKING_ID, 1),
+                Event::new(EV_ABS, ABS_MT_POSITION_X, 500),
+                Event::new(EV_ABS, ABS_MT_POSITION_Y, 600),
+                Event::new(EV_ABS, ABS_X, 100),
+                Event::new(EV_ABS, ABS_Y, 200),
+            ]
+        );
+        assert!(
+            state
+                .frame(&[
+                    TouchPoint {
+                        id: 0,
+                        x: 100,
+                        y: 200
+                    },
+                    TouchPoint {
+                        id: 2,
+                        x: 500,
+                        y: 600
+                    },
+                ])
+                .is_empty()
+        );
+        assert_eq!(
+            state.frame(&[
+                TouchPoint {
+                    id: 0,
+                    x: 100,
+                    y: 200
+                },
+                TouchPoint {
+                    id: 2,
+                    x: 520,
+                    y: 610
+                },
+            ]),
+            vec![
+                Event::new(EV_ABS, ABS_MT_SLOT, 2),
+                Event::new(EV_ABS, ABS_MT_POSITION_X, 520),
+                Event::new(EV_ABS, ABS_MT_POSITION_Y, 610),
+            ]
+        );
+        assert_eq!(
+            state.frame(&[TouchPoint {
+                id: 2,
+                x: 520,
+                y: 610
+            }]),
+            vec![
+                Event::new(EV_ABS, ABS_MT_SLOT, 0),
+                Event::new(EV_ABS, ABS_MT_TRACKING_ID, -1),
+                Event::new(EV_ABS, ABS_X, 520),
+                Event::new(EV_ABS, ABS_Y, 610),
+            ]
+        );
+        assert_eq!(
+            state.frame(&[]),
+            vec![
+                Event::new(EV_ABS, ABS_MT_SLOT, 2),
+                Event::new(EV_ABS, ABS_MT_TRACKING_ID, -1),
+                Event::new(EV_KEY, BTN_TOUCH, 0),
+            ]
+        );
     }
 }

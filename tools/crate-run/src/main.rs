@@ -417,6 +417,7 @@ fn run(args: Args) -> Result<StopReason> {
         input: InputConfig {
             keyboard: args.display.is_some(),
             tablet: args.display.is_some(),
+            touchscreen: false,
         },
     })?);
 
