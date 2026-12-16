@@ -83,12 +83,17 @@ itself. On iOS the app passes in executable memory that a debugger it attached
 has prepared (see `crate_config_set_jit_region`); crate cannot get its own
 there.
 
-For audio playback, call `crate_config_add_audio_output` before creating the
-machine. Linux can then use the `virtio_snd` driver. The device offers one
-48 kHz stereo S16_LE stream. A guest mixer can convert other sample rates.
-The engine delivers interleaved samples on a worker thread. The application
-copies them into a bounded playback queue and keeps the callback context
-alive until `crate_machine_free` returns. Capture is unsupported.
+For audio, call `crate_config_add_audio` before creating the machine. Linux
+can then use the `virtio_snd` driver. The device offers one 48 kHz stereo
+S16_LE playback stream when `output` is given and one 48 kHz stereo S16_LE
+capture stream when `input` is given (both share one sound card; either can
+be omitted). A guest mixer can convert other sample rates. The engine runs
+both streams on a worker thread at the card's sample rate: it hands playback
+samples to `output` and fills capture periods from `input`. The application
+copies playback samples into a bounded queue, supplies microphone samples
+from a bounded buffer (silence on underrun), and keeps the callback context
+alive until `crate_machine_free` returns. `crate_config_add_audio_output`
+remains as the playback-only entry point.
 
 `tools/crate-boot/build.sh` builds a C program that boots a guest through the
 API, as an app does:

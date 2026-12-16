@@ -226,12 +226,23 @@ typedef struct crate_audio_callbacks {
        callback must not wait for a device, call back into the machine or
        block on the UI. */
     void (*output)(void *context, const int16_t *interleaved, size_t frames);
+    /* Capture at 48000 Hz, same frame layout. Fill every sample of the
+       buffer. The engine paces capture on its own thread and calls this only
+       while the guest's capture stream is running; return promptly, do not
+       wait for a device or call back into the machine. */
+    void (*input)(void *context, int16_t *interleaved, size_t frames);
 } crate_audio_callbacks;
 
-/* Add one playback-only virtio sound device. The callbacks are copied.
-   Keep context alive until crate_machine_free returns for every machine
-   made with this config. A missing output callback or a second device
-   returns CRATE_ERR_INVALID_ARGUMENT. No sound device is added by default. */
+/* Add one virtio sound device with playback, capture, or both, depending on
+   which callbacks are non-NULL. The callbacks are copied. Keep context alive
+   until crate_machine_free returns for every machine made with this config.
+   A second device, or a call with neither callback, returns
+   CRATE_ERR_INVALID_ARGUMENT. No sound device is added by default. */
+crate_status crate_config_add_audio(crate_config *config,
+                                     const crate_audio_callbacks *callbacks);
+
+/* Add one playback-only virtio sound device. As crate_config_add_audio, but
+   requires `output` and ignores `input`. */
 crate_status crate_config_add_audio_output(crate_config *config,
                                             const crate_audio_callbacks *callbacks);
 

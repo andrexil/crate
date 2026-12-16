@@ -114,8 +114,8 @@ pub struct VirtConfig {
     /// virtio-gpu devices, each with one screen.
     pub displays: Vec<DisplayConfig>,
     pub input: InputConfig,
-    /// One optional playback-only virtio sound card, 48 kHz stereo.
-    pub audio: Option<sound::Output>,
+    /// One optional virtio sound card: 48 kHz stereo playback and/or capture.
+    pub audio: Option<sound::Audio>,
 }
 
 enum ConsoleHandle {
@@ -319,8 +319,8 @@ impl VirtMachine {
             tablet = Some(device.sender());
             devices.push(Box::new(device));
         }
-        if let Some(output) = config.audio {
-            devices.push(Box::new(Sound::new(output, run.clone())?));
+        if let Some(audio) = config.audio {
+            devices.push(Box::new(Sound::new(audio, run.clone())?));
         }
         let virtio_count = devices.len();
         for (slot, device) in devices.into_iter().enumerate() {
@@ -712,7 +712,10 @@ mod tests {
                 input_ready: None,
             })
             .collect();
-        full.audio = Some(Arc::new(|_| {}));
+        full.audio = Some(sound::Audio {
+            output: Some(Arc::new(|_| {})),
+            input: None,
+        });
         assert!(matches!(
             VirtMachine::new(full),
             Err(Error::InvalidArgument(message)) if message.contains("virtio devices")

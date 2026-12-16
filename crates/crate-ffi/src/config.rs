@@ -46,12 +46,16 @@ pub(crate) struct Network {
 pub type OutputFn = unsafe extern "C" fn(*mut c_void, u32, *const u8, usize);
 pub type InputReadyFn = unsafe extern "C" fn(*mut c_void, u32);
 
+pub type AudioOutputFn = unsafe extern "C" fn(*mut c_void, *const i16, usize);
+pub type AudioInputFn = unsafe extern "C" fn(*mut c_void, *mut i16, usize);
+
 /// `crate_audio_callbacks`, as laid out in crate.h.
 #[repr(C)]
 pub struct AudioCallbacks {
     size: usize,
     context: *mut c_void,
-    output: Option<unsafe extern "C" fn(*mut c_void, *const i16, usize)>,
+    output: Option<AudioOutputFn>,
+    input: Option<AudioInputFn>,
 }
 
 /// `crate_console_callbacks`, as laid out in crate.h.
@@ -100,7 +104,7 @@ pub struct Config {
     pub(crate) disks: Vec<Disk>,
     pub(crate) networks: Vec<Network>,
     pub(crate) consoles: Vec<Console>,
-    pub(crate) audio: Option<sound::Output>,
+    pub(crate) audio: Option<sound::Audio>,
     pub(crate) displays: Vec<crate::display::Display>,
     /// CRATE_INPUT_* bits.
     pub(crate) input: u32,
@@ -651,17 +655,16 @@ pub unsafe extern "C" fn crate_config_add_console(
     }
 }
 
-/// `crate_config_add_audio_output`.
+/// Add a sound card from `callbacks`. `require_output` keeps the older
+/// playback-only entry point from accepting a capture-only card.
 ///
 /// # Safety
 ///
-/// As for `crate_config_free`. A non-null `callbacks` points to at least
-/// its size field and the bytes that size promises. The callback and its
-/// context must be valid on the audio thread until the machine is freed.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn crate_config_add_audio_output(
+/// The caller guarantees a live config and the declared callback bytes.
+unsafe fn add_audio(
     config: *mut Config,
     callbacks: *const AudioCallbacks,
+    require_output: bool,
 ) -> Status {
     // SAFETY: the caller guarantees a live config and the declared bytes.
     unsafe {
@@ -672,17 +675,69 @@ pub unsafe extern "C" fn crate_config_add_audio_output(
             if callbacks.is_null() || (*callbacks).size < size_of::<AudioCallbacks>() {
                 return fail(Status::InvalidArgument, "missing audio callbacks");
             }
-            let Some(output) = (*callbacks).output else {
-                return fail(Status::InvalidArgument, "missing audio output callback");
+            let output = (*callbacks).output;
+            let input = if require_output {
+                None
+            } else {
+                (*callbacks).input
             };
+            if require_output && output.is_none() {
+                return fail(Status::InvalidArgument, "missing audio output callback");
+            }
+            if output.is_none() && input.is_none() {
+                return fail(
+                    Status::InvalidArgument,
+                    "missing audio output and input callbacks",
+                );
+            }
             let context = Context((*callbacks).context);
-            c.audio = Some(Arc::new(move |samples| {
-                // The device emits complete interleaved stereo frames.
-                output(context.get(), samples.as_ptr(), samples.len() / 2)
-            }));
+            let output = output.map(|output| {
+                Arc::new(move |samples: &[i16]| {
+                    // The device emits complete interleaved stereo frames.
+                    output(context.get(), samples.as_ptr(), samples.len() / 2)
+                }) as sound::Output
+            });
+            let input = input.map(|input| {
+                Arc::new(move |samples: &mut [i16]| {
+                    // The device expects complete interleaved stereo frames.
+                    input(context.get(), samples.as_mut_ptr(), samples.len() / 2)
+                }) as sound::Input
+            });
+            c.audio = Some(sound::Audio { output, input });
             Status::Ok
         })
     }
+}
+
+/// `crate_config_add_audio`: a virtio sound card with playback, capture, or
+/// both, depending on which callbacks are given.
+///
+/// # Safety
+///
+/// As for `crate_config_free`. A non-null `callbacks` points to at least
+/// its size field and the bytes that size promises. Each non-null callback and
+/// `context` must stay valid on the audio thread until the machine is freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn crate_config_add_audio(
+    config: *mut Config,
+    callbacks: *const AudioCallbacks,
+) -> Status {
+    // SAFETY: the caller guarantees a live config and the declared bytes.
+    unsafe { add_audio(config, callbacks, false) }
+}
+
+/// `crate_config_add_audio_output`: a playback-only virtio sound card.
+///
+/// # Safety
+///
+/// As for `crate_config_add_audio`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn crate_config_add_audio_output(
+    config: *mut Config,
+    callbacks: *const AudioCallbacks,
+) -> Status {
+    // SAFETY: the caller guarantees a live config and the declared bytes.
+    unsafe { add_audio(config, callbacks, true) }
 }
 
 /// `crate_config_set_state_callback`.
@@ -733,6 +788,7 @@ mod tests {
             size: size_of::<AudioCallbacks>(),
             context: std::ptr::from_mut(&mut received).cast(),
             output: None,
+            input: None,
         };
         // SAFETY: the config, callback and context live through all calls.
         unsafe {
@@ -754,6 +810,78 @@ mod tests {
             output(&[i16::MIN, 0, 17, i16::MAX]);
         }
         assert_eq!(received, [i16::MIN, 0, 17, i16::MAX]);
+    }
+
+    #[test]
+    fn audio_capture_is_optional_and_passes_frame_counts() {
+        unsafe extern "C" fn record(ctx: *mut c_void, pcm: *mut i16, frames: usize) {
+            // SAFETY: this test passes a live Vec and calls the callback once.
+            unsafe {
+                let samples = std::slice::from_raw_parts(pcm, frames * 2);
+                for (i, sample) in samples.iter_mut().enumerate() {
+                    *sample = i as i16;
+                }
+                (*ctx.cast::<Vec<i16>>()).extend_from_slice(samples);
+            }
+        }
+        unsafe extern "C" fn silence(_ctx: *mut c_void, _pcm: *const i16, _frames: usize) {}
+
+        let mut received = Vec::<i16>::new();
+        let mut callbacks = AudioCallbacks {
+            size: size_of::<AudioCallbacks>(),
+            context: std::ptr::from_mut(&mut received).cast(),
+            output: None,
+            input: Some(record),
+        };
+        // SAFETY: the config, callbacks and context live through all calls.
+        unsafe {
+            let config = new();
+            assert_eq!(
+                crate_config_add_audio(config, std::ptr::null()),
+                Status::InvalidArgument
+            );
+            assert_eq!(
+                crate_config_add_audio_output(config, &callbacks),
+                Status::InvalidArgument,
+                "the old entry point needs playback"
+            );
+            assert_eq!(crate_config_add_audio(config, &callbacks), Status::Ok);
+            assert_eq!(
+                crate_config_add_audio(config, &callbacks),
+                Status::InvalidArgument
+            );
+            let audio = (*config).audio.clone().unwrap();
+            crate_config_free(config);
+            let mut output = [0i16; 4];
+            audio.input.as_ref().unwrap()(&mut output);
+            assert_eq!(output, [0, 1, 2, 3]);
+        }
+        assert_eq!(received, [0, 1, 2, 3]);
+
+        // Both callbacks on one card.
+        let mut both = AudioCallbacks {
+            size: size_of::<AudioCallbacks>(),
+            context: std::ptr::from_mut(&mut received).cast(),
+            output: Some(silence),
+            input: Some(record),
+        };
+        // SAFETY: as above.
+        unsafe {
+            let config = new();
+            assert_eq!(crate_config_add_audio(config, &both), Status::Ok);
+            let audio = (*config).audio.clone().unwrap();
+            assert!(audio.output.is_some() && audio.input.is_some());
+            assert_eq!(audio.streams(), 2);
+            crate_config_free(config);
+        }
+        both.output = None;
+        // SAFETY: a config made here, freed at the end.
+        unsafe {
+            let config = new();
+            assert_eq!(crate_config_add_audio(config, &both), Status::Ok);
+            assert_eq!((*config).audio.as_ref().unwrap().streams(), 1);
+            crate_config_free(config);
+        }
     }
 
     #[test]
