@@ -805,9 +805,9 @@ mod tests {
             callbacks.output = Some(record);
             assert_eq!(add(&callbacks), Status::Ok);
             assert_eq!(add(&callbacks), Status::InvalidArgument);
-            let output = (*config).audio.clone().unwrap();
+            let audio = (*config).audio.clone().unwrap();
             crate_config_free(config);
-            output(&[i16::MIN, 0, 17, i16::MAX]);
+            (audio.output.as_ref().unwrap())(&[i16::MIN, 0, 17, i16::MAX]);
         }
         assert_eq!(received, [i16::MIN, 0, 17, i16::MAX]);
     }
@@ -817,7 +817,7 @@ mod tests {
         unsafe extern "C" fn record(ctx: *mut c_void, pcm: *mut i16, frames: usize) {
             // SAFETY: this test passes a live Vec and calls the callback once.
             unsafe {
-                let samples = std::slice::from_raw_parts(pcm, frames * 2);
+                let samples = std::slice::from_raw_parts_mut(pcm, frames * 2);
                 for (i, sample) in samples.iter_mut().enumerate() {
                     *sample = i as i16;
                 }
@@ -827,7 +827,7 @@ mod tests {
         unsafe extern "C" fn silence(_ctx: *mut c_void, _pcm: *const i16, _frames: usize) {}
 
         let mut received = Vec::<i16>::new();
-        let mut callbacks = AudioCallbacks {
+        let callbacks = AudioCallbacks {
             size: size_of::<AudioCallbacks>(),
             context: std::ptr::from_mut(&mut received).cast(),
             output: None,
