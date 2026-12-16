@@ -23,6 +23,13 @@ crate-hvf = { path = "crates/crate-hvf" }
 crate-virt = { path = "crates/crate-virt" }
 crate-vnc = { path = "crates/crate-vnc" }
 
+# The engine ships inside the app: one optimized static library per slice.
+# LTO across crates lets the JIT's hot slow paths and device code inline.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 

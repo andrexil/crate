@@ -21,6 +21,12 @@ stage=$root/target/xcframework/stage
 # The oldest systems the app supports, so its linker does not warn.
 export IPHONEOS_DEPLOYMENT_TARGET=${IPHONEOS_DEPLOYMENT_TARGET:-17.0}
 export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-13.0}
+# Apple M1/A14-class features (LSE atomics, CRC, dot product, FP16) for the
+# arm64 slices; all arm64 iPhones/iPads and Apple-silicon Macs have them.
+# Set CRATE_GENERIC_CPU=1 for a build that must run on older arm64 devices.
+if [ "${CRATE_GENERIC_CPU:-0}" != 1 ]; then
+    export RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=apple-a14"
+fi
 
 rm -rf "$stage" "$out"
 # In a folder named for the module: Xcode copies every library's headers into
