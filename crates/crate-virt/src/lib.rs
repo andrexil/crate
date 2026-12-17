@@ -88,6 +88,8 @@ pub struct InputConfig {
     pub tablet: bool,
     /// A direct multi-touch touchscreen.
     pub touchscreen: bool,
+    /// A direct stylus tablet with pressure and tilt.
+    pub stylus: bool,
 }
 
 /// The modes a display offers unless told otherwise: the preferred first.
@@ -327,6 +329,12 @@ impl VirtMachine {
             touchscreen = Some(device.sender());
             devices.push(Box::new(device));
         }
+        let mut stylus = None;
+        if config.input.stylus {
+            let device = Input::new(InputKind::Stylus, "crate stylus");
+            stylus = Some(device.sender());
+            devices.push(Box::new(device));
+        }
         if let Some(audio) = config.audio {
             devices.push(Box::new(Sound::new(audio, run.clone())?));
         }
@@ -381,7 +389,7 @@ impl VirtMachine {
             board,
             consoles,
             displays,
-            input: Arc::new(Inputs::new(keyboard, tablet, touchscreen)),
+            input: Arc::new(Inputs::new(keyboard, tablet, touchscreen, stylus)),
             dtb,
             _ram: ram,
         })

@@ -140,6 +140,10 @@ pub trait InputSink: Send + Sync {
     fn scroll(&self, dx: i32, dy: i32);
     /// All fingers down on the touchscreen now; an empty slice lifts them.
     fn touch(&self, _points: &[TouchPoint]) {}
+    /// The pen on the stylus tablet: tip position 0 to `POINTER_MAX` across
+    /// the screen, pressure 0 to 4095, tilt -9000 to 9000 on each axis, and
+    /// whether the tip touches the screen.
+    fn pen(&self, _x: u32, _y: u32, _pressure: u32, _tilt_x: i32, _tilt_y: i32, _touching: bool) {}
 }
 
 #[cfg(test)]

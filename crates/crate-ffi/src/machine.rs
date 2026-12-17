@@ -237,6 +237,7 @@ fn build(config: &Config) -> Result<(VirtMachine, Vec<Arc<AppDisplay>>), Status>
             keyboard: config.input & display::INPUT_KEYBOARD != 0,
             tablet: config.input & display::INPUT_TABLET != 0,
             touchscreen: config.input & display::INPUT_TOUCHSCREEN != 0,
+            stylus: config.input & display::INPUT_STYLUS != 0,
         },
     })
     .map_err(fail_with)?;

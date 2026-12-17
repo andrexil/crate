@@ -338,13 +338,14 @@ crate_status crate_display_set_modes(crate_machine *machine, uint32_t display,
 /* ---------------------------------------------------------------- input */
 
 #define CRATE_INPUT_KEYBOARD (1u << 0)
-#define CRATE_INPUT_TABLET (1u << 1)     /* an absolute pointer: positions, not movements */
+#define CRATE_INPUT_TABLET (1u << 1)      /* an absolute pointer: positions, not movements */
 #define CRATE_INPUT_TOUCHSCREEN (1u << 2) /* a direct multi-touch screen, up to 10 fingers */
+#define CRATE_INPUT_STYLUS (1u << 3)      /* a direct pen tablet: pressure and tilt */
 
 /* virtio-input devices: a keyboard, a tablet with three buttons and a wheel
-   each way, and a direct multi-touch touchscreen, each its own device. A
-   machine with a display wants all three: without input devices the guest
-   ignores the app. */
+   each way, a direct multi-touch touchscreen and a direct stylus tablet, each
+   its own device. A machine with a display wants all of them: without input
+   devices the guest ignores the app. */
 crate_status crate_config_add_input(crate_config *config, uint32_t devices);
 
 /* Keys are Linux input event codes (KEY_A is 30), the guest's own names for them. */
@@ -364,6 +365,12 @@ typedef struct crate_touch_point {
 } crate_touch_point;
 /* All fingers down on the touchscreen now, or NULL/0 to lift them all. */
 void crate_input_touch(crate_machine *machine, const crate_touch_point *points, size_t count);
+
+/* The pen on the stylus tablet. x and y are 0 to 32767 across the display;
+   pressure is 0 to 4095; tilt_x and tilt_y are -9000 to 9000. touching is
+   true while the tip is on the screen and false when it lifts. */
+void crate_input_pen(crate_machine *machine, uint32_t x, uint32_t y, uint32_t pressure,
+                     int32_t tilt_x, int32_t tilt_y, bool touching);
 
 /* ---------------------------------------------------------------- running it */
 

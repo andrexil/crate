@@ -47,6 +47,9 @@ pub const REL_HWHEEL: u16 = 0x06;
 pub const REL_WHEEL: u16 = 0x08;
 pub const ABS_X: u16 = 0x00;
 pub const ABS_Y: u16 = 0x01;
+pub const ABS_PRESSURE: u16 = 0x18;
+pub const ABS_TILT_X: u16 = 0x1a;
+pub const ABS_TILT_Y: u16 = 0x1b;
 pub const ABS_MT_SLOT: u16 = 0x2f;
 pub const ABS_MT_POSITION_X: u16 = 0x35;
 pub const ABS_MT_POSITION_Y: u16 = 0x36;
@@ -54,11 +57,14 @@ pub const ABS_MT_TRACKING_ID: u16 = 0x39;
 pub const BTN_LEFT: u16 = 0x110;
 pub const BTN_RIGHT: u16 = 0x111;
 pub const BTN_MIDDLE: u16 = 0x112;
+pub const BTN_TOOL_PEN: u16 = 0x140;
 pub const BTN_TOUCH: u16 = 0x14a;
 /// INPUT_PROP_DIRECT (bit 1 of the property bitmap): a touchscreen, not a
 /// pointer.
 const INPUT_PROP_DIRECT: u16 = 0x01;
 const TRACKING_MAX: u16 = u16::MAX;
+const PEN_PRESSURE_MAX: u32 = 4095;
+const PEN_TILT_MAX: i32 = 9000;
 /// The keyboard offers every key code from 1 (KEY_ESC) to this (KEY_MICMUTE).
 const LAST_KEY: u16 = 248;
 
@@ -74,6 +80,9 @@ pub enum InputKind {
     /// A direct multi-touch screen, 0 to POINTER_MAX on each axis, with up to
     /// MAX_TOUCHES fingers.
     Touchscreen,
+    /// A direct stylus tablet: position 0 to POINTER_MAX, pressure 0 to 4095,
+    /// tilt -9000 to 9000 each way.
+    Stylus,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,6 +200,7 @@ impl Input {
                     InputKind::Keyboard => 1,
                     InputKind::Tablet => 2,
                     InputKind::Touchscreen => 3,
+                    InputKind::Stylus => 4,
                 };
                 [BUS_VIRTUAL, VENDOR, product, 1]
                     .iter()
@@ -198,7 +208,7 @@ impl Input {
                     .collect()
             }
             (CFG_PROP_BITS, 0) => match self.kind {
-                InputKind::Touchscreen => bitmap(&[INPUT_PROP_DIRECT]),
+                InputKind::Touchscreen | InputKind::Stylus => bitmap(&[INPUT_PROP_DIRECT]),
                 _ => Vec::new(),
             },
             (CFG_EV_BITS, kind) => bitmap(&self.codes(kind as u16)),
@@ -226,6 +236,10 @@ impl Input {
                 ABS_MT_POSITION_Y,
                 ABS_MT_TRACKING_ID,
             ],
+            (InputKind::Stylus, EV_KEY) => vec![BTN_TOOL_PEN, BTN_TOUCH],
+            (InputKind::Stylus, EV_ABS) => {
+                vec![ABS_X, ABS_Y, ABS_PRESSURE, ABS_TILT_X, ABS_TILT_Y]
+            }
             _ => Vec::new(),
         }
     }
@@ -245,6 +259,14 @@ impl Input {
                 }
                 ABS_MT_SLOT => Some([0, (MAX_TOUCHES - 1) as u32, 0, 0, 0]),
                 ABS_MT_TRACKING_ID => Some([0, u32::from(TRACKING_MAX), 0, 0, 0]),
+                _ => None,
+            },
+            InputKind::Stylus => match axis {
+                ABS_X | ABS_Y => Some([0, POINTER_MAX, 0, 0, 0]),
+                ABS_PRESSURE => Some([0, PEN_PRESSURE_MAX, 0, 0, 0]),
+                ABS_TILT_X | ABS_TILT_Y => {
+                    Some([-PEN_TILT_MAX as u32, PEN_TILT_MAX as u32, 0, 0, 0])
+                }
                 _ => None,
             },
         };
@@ -439,13 +461,66 @@ impl TouchState {
     }
 }
 
-/// A keyboard, a tablet and a touchscreen behind `InputSink`.
+/// The pen's proximity and tip state, so each frame can be sent as a Linux
+/// tablet protocol B stylus.
+#[derive(Default)]
+struct PenState {
+    in_proximity: bool,
+    touching: bool,
+}
+
+impl PenState {
+    fn frame(
+        &mut self,
+        x: u32,
+        y: u32,
+        pressure: u32,
+        tilt_x: i32,
+        tilt_y: i32,
+        touching: bool,
+    ) -> Vec<Event> {
+        let mut events = Vec::new();
+        if touching {
+            if !self.in_proximity {
+                events.push(Event::new(EV_KEY, BTN_TOOL_PEN, 1));
+                self.in_proximity = true;
+            }
+            if !self.touching {
+                events.push(Event::new(EV_KEY, BTN_TOUCH, 1));
+                self.touching = true;
+            }
+            let x = x.min(POINTER_MAX);
+            let y = y.min(POINTER_MAX);
+            let pressure = pressure.min(PEN_PRESSURE_MAX);
+            let tilt_x = tilt_x.clamp(-PEN_TILT_MAX, PEN_TILT_MAX);
+            let tilt_y = tilt_y.clamp(-PEN_TILT_MAX, PEN_TILT_MAX);
+            events.push(Event::new(EV_ABS, ABS_X, x as i32));
+            events.push(Event::new(EV_ABS, ABS_Y, y as i32));
+            events.push(Event::new(EV_ABS, ABS_PRESSURE, pressure as i32));
+            events.push(Event::new(EV_ABS, ABS_TILT_X, tilt_x));
+            events.push(Event::new(EV_ABS, ABS_TILT_Y, tilt_y));
+        } else if self.in_proximity || self.touching {
+            if self.touching {
+                events.push(Event::new(EV_KEY, BTN_TOUCH, 0));
+                self.touching = false;
+            }
+            events.push(Event::new(EV_ABS, ABS_PRESSURE, 0));
+            events.push(Event::new(EV_KEY, BTN_TOOL_PEN, 0));
+            self.in_proximity = false;
+        }
+        events
+    }
+}
+
+/// A keyboard, a tablet, a touchscreen and a stylus behind `InputSink`.
 pub struct Inputs {
     keyboard: Option<EventSender>,
     tablet: Option<EventSender>,
     touchscreen: Option<EventSender>,
+    stylus: Option<EventSender>,
     buttons: Mutex<u32>,
     touch: Mutex<TouchState>,
+    pen: Mutex<PenState>,
 }
 
 impl Inputs {
@@ -453,13 +528,16 @@ impl Inputs {
         keyboard: Option<EventSender>,
         tablet: Option<EventSender>,
         touchscreen: Option<EventSender>,
+        stylus: Option<EventSender>,
     ) -> Self {
         Inputs {
             keyboard,
             tablet,
             touchscreen,
+            stylus,
             buttons: Mutex::new(0),
             touch: Mutex::new(TouchState::default()),
+            pen: Mutex::new(PenState::default()),
         }
     }
 }
@@ -521,6 +599,20 @@ impl InputSink for Inputs {
             touchscreen.send(&events);
         }
     }
+
+    fn pen(&self, x: u32, y: u32, pressure: u32, tilt_x: i32, tilt_y: i32, touching: bool) {
+        let Some(stylus) = &self.stylus else {
+            return;
+        };
+        let events = self
+            .pen
+            .lock()
+            .unwrap()
+            .frame(x, y, pressure, tilt_x, tilt_y, touching);
+        if !events.is_empty() {
+            stylus.send(&events);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -569,7 +661,7 @@ mod tests {
     fn delivers_events_and_keeps_a_backlog() {
         let memory = memory();
         let mut dev = Input::new(InputKind::Tablet, "t");
-        let inputs = Inputs::new(None, Some(dev.sender()), None);
+        let inputs = Inputs::new(None, Some(dev.sender()), None, None);
         inputs.pointer(1, 2, 0);
         dev.activate(Activation {
             memory: memory.clone(),
@@ -725,6 +817,70 @@ mod tests {
                 Event::new(EV_ABS, ABS_MT_SLOT, 2),
                 Event::new(EV_ABS, ABS_MT_TRACKING_ID, -1),
                 Event::new(EV_KEY, BTN_TOUCH, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn stylus_answers_queries_and_sends_pressure_and_tilt() {
+        let mut dev = Input::new(InputKind::Stylus, "crate stylus");
+        assert_eq!(ask(&mut dev, CFG_ID_NAME, 0), b"crate stylus");
+        assert_eq!(
+            ask(&mut dev, CFG_ID_DEVIDS, 0),
+            [6, 0, 0x72, 0x63, 4, 0, 1, 0]
+        );
+        assert_eq!(ask(&mut dev, CFG_PROP_BITS, 0), [0b10]);
+        let keys = ask(&mut dev, CFG_EV_BITS, EV_KEY as u8);
+        assert_eq!(keys.len(), BTN_TOUCH as usize / 8 + 1);
+        for code in [BTN_TOOL_PEN, BTN_TOUCH] {
+            assert_eq!(keys[code as usize / 8] & (1 << (code % 8)), 1 << (code % 8));
+        }
+        let axes = ask(&mut dev, CFG_EV_BITS, EV_ABS as u8);
+        for code in [ABS_X, ABS_Y, ABS_PRESSURE, ABS_TILT_X, ABS_TILT_Y] {
+            assert_eq!(axes[code as usize / 8] & (1 << (code % 8)), 1 << (code % 8));
+        }
+        let pressure = ask(&mut dev, CFG_ABS_INFO, ABS_PRESSURE as u8);
+        assert_eq!(&pressure[4..8], &PEN_PRESSURE_MAX.to_le_bytes());
+        let tilt_x = ask(&mut dev, CFG_ABS_INFO, ABS_TILT_X as u8);
+        assert_eq!(&tilt_x[0..4], &(-PEN_TILT_MAX as u32).to_le_bytes());
+        assert_eq!(&tilt_x[4..8], &PEN_TILT_MAX.to_le_bytes());
+        let tilt_y = ask(&mut dev, CFG_ABS_INFO, ABS_TILT_Y as u8);
+        assert_eq!(&tilt_y[0..4], &(-PEN_TILT_MAX as u32).to_le_bytes());
+        assert_eq!(
+            ask(&mut dev, CFG_ABS_INFO, ABS_MT_SLOT as u8),
+            Vec::<u8>::new()
+        );
+
+        let mut pen = PenState::default();
+        assert!(pen.frame(1, 1, 0, 0, 0, false).is_empty());
+        assert_eq!(
+            pen.frame(100, 200, 2048, -9000, 9000, true),
+            vec![
+                Event::new(EV_KEY, BTN_TOOL_PEN, 1),
+                Event::new(EV_KEY, BTN_TOUCH, 1),
+                Event::new(EV_ABS, ABS_X, 100),
+                Event::new(EV_ABS, ABS_Y, 200),
+                Event::new(EV_ABS, ABS_PRESSURE, 2048),
+                Event::new(EV_ABS, ABS_TILT_X, -9000),
+                Event::new(EV_ABS, ABS_TILT_Y, 9000),
+            ]
+        );
+        assert_eq!(
+            pen.frame(120, 220, 5000, 10000, -10000, true),
+            vec![
+                Event::new(EV_ABS, ABS_X, 120),
+                Event::new(EV_ABS, ABS_Y, 220),
+                Event::new(EV_ABS, ABS_PRESSURE, 4095),
+                Event::new(EV_ABS, ABS_TILT_X, 9000),
+                Event::new(EV_ABS, ABS_TILT_Y, -9000),
+            ]
+        );
+        assert_eq!(
+            pen.frame(120, 220, 0, 0, 0, false),
+            vec![
+                Event::new(EV_KEY, BTN_TOUCH, 0),
+                Event::new(EV_ABS, ABS_PRESSURE, 0),
+                Event::new(EV_KEY, BTN_TOOL_PEN, 0),
             ]
         );
     }
